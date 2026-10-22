@@ -22,8 +22,19 @@ func Test_unstableInt(t *testing.T) {
 		{"3", []byte(`"9223372036854775807"`), math.MaxInt, false},
 		{"4", []byte(`"-9223372036854775808"`), math.MinInt, false},
 		{"5", []byte(`"0"`), 0, false},
-		{"6", []byte(`"9.9"`), 0, true},
-		{"6", []byte(`"`), 0, true},
+		{"6", []byte(`"9.9"`), 9, false}, // 浮点字符串按截断处理
+		{"7", []byte(`"`), 0, true},
+		{"8", []byte(`3`), 3, false},        // 裸数字
+		{"9", []byte(`-3`), -3, false},      // 裸负数
+		{"10", []byte(`3.0`), 3, false},     // 裸浮点
+		{"11", []byte(`"-3.9"`), -3, false}, // 向零截断
+		{"12", []byte(`null`), 0, false},
+		{"13", []byte(`"null"`), 0, false},
+		{"14", []byte(` `), 0, false},      // 空白输入
+		{"15", []byte(`"abc"`), 0, true},   // 非数字字符串
+		{"16", []byte(`"NaN"`), 0, true},   // NaN 不合法
+		{"17", []byte(`"Inf"`), 0, true},   // Inf 不合法
+		{"18", []byte(`"1e999"`), 0, true}, // 溢出
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -54,6 +65,9 @@ func Test_unstableInt(t *testing.T) {
 		{[]byte(`{}`), []byte(`{"A":null}`)},
 		{[]byte(`{"A":"9223372036854775807"}`), []byte(`{"A":9223372036854775807}`)},
 		{[]byte(`{"A":"-1"}`), []byte(`{"A":-1}`)},
+		{[]byte(`{"A":3}`), []byte(`{"A":3}`)},
+		{[]byte(`{"A":3.0}`), []byte(`{"A":3}`)},
+		{[]byte(`{"A":null}`), []byte(`{"A":null}`)},
 	}
 	for _, tt := range tests2 {
 		t.Run(string(tt.in), func(t *testing.T) {
@@ -92,6 +106,13 @@ func Test_UnstableFloat(t *testing.T) {
 		{"5", []byte(`"0.0"`), 0, false},
 		{"6", []byte(`"9.99"`), 9.99, false},
 		{"7", []byte(`"`), 0, true},
+		{"8", []byte(`2.5`), 2.5, false},   // 裸数字
+		{"9", []byte(`-2.5`), -2.5, false}, // 裸负数
+		{"10", []byte(`null`), 0, false},
+		{"11", []byte(`"null"`), 0, false},
+		{"12", []byte(` `), 0, false},    // 空白输入
+		{"13", []byte(`"abc"`), 0, true}, // 非数字字符串
+		{"14", []byte(`"NaN"`), 0, true}, // NaN 不合法
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -122,6 +143,8 @@ func Test_UnstableFloat(t *testing.T) {
 		{[]byte(`{}`), []byte(`{"A":null}`)},
 		{[]byte(`{"A":"922.22"}`), []byte(`{"A":922.22}`)},
 		{[]byte(`{"A":"-10.0"}`), []byte(`{"A":-10}`)},
+		{[]byte(`{"A":2.5}`), []byte(`{"A":2.5}`)},
+		{[]byte(`{"A":null}`), []byte(`{"A":null}`)},
 	}
 	for _, tt := range tests2 {
 		t.Run(string(tt.in), func(t *testing.T) {
@@ -142,6 +165,122 @@ func Test_UnstableFloat(t *testing.T) {
 			}
 			if !bytes.Equal(b, plains) {
 				t.Errorf("UnstableFloat.MarshalJSON() = %s, want %s", string(b), string(plains))
+			}
+		})
+	}
+}
+
+// 解析 null 时应清零，避免复用变量时残留旧值
+func Test_UnstableValue_resetOnReuse(t *testing.T) {
+	i := UnstableInt(42)
+	if err := i.UnmarshalJSON([]byte(`null`)); err != nil || i != 0 {
+		t.Fatalf("UnstableInt reset: err=%v value=%v", err, i)
+	}
+
+	f := UnstableFloat(42)
+	if err := f.UnmarshalJSON([]byte(`null`)); err != nil || f != 0 {
+		t.Fatalf("UnstableFloat reset: err=%v value=%v", err, f)
+	}
+
+	s := UnstableString("old")
+	if err := s.UnmarshalJSON([]byte(`null`)); err != nil || s != "" {
+		t.Fatalf("UnstableString reset: err=%v value=%q", err, s)
+	}
+}
+
+// NaN / Inf 不是合法 JSON，应序列化为 null
+func Test_UnstableFloat_marshalSpecial(t *testing.T) {
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		b, err := json.Marshal(UnstableFloat(v))
+		if err != nil {
+			t.Fatalf("json.Marshal(%v) error = %v", v, err)
+		}
+		if string(b) != "null" {
+			t.Errorf("json.Marshal(%v) = %s, want null", v, b)
+		}
+	}
+}
+
+func Test_UnstableString(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      []byte
+		out     string
+		wantErr bool
+	}{
+		{"字符串", []byte(`"abc"`), "abc", false},
+		{"数字字面量", []byte(`95.65`), "95.65", false},
+		{"整数字面量", []byte(`42`), "42", false},
+		{"负数", []byte(`-1.5`), "-1.5", false},
+		{"空字符串", []byte(`""`), "", false},
+		{"null", []byte(`null`), "", false},
+		{"字符串null", []byte(`"null"`), "", false},
+		{"空白", []byte(` `), "", false},
+		{"转义字符", []byte(`"a\"b\n"`), "a\"b\n", false},
+		{"未闭合字符串", []byte(`"`), "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var s UnstableString
+			err := s.UnmarshalJSON(tt.in)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("UnstableString.UnmarshalJSON() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if string(s) != tt.out {
+				t.Fatalf("UnstableString.UnmarshalJSON() = %q, want %q", s, tt.out)
+			}
+		})
+	}
+}
+
+func Test_UnstableString_MarshalJSON(t *testing.T) {
+	tests := []struct {
+		name string
+		in   UnstableString
+		out  string
+	}{
+		{"普通值", UnstableString("abc"), `"abc"`},
+		{"数字文本", UnstableString("95.65"), `"95.65"`},
+		{"空值", UnstableString(""), `null`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b, err := tt.in.MarshalJSON()
+			if err != nil {
+				t.Fatalf("UnstableString.MarshalJSON() error = %v", err)
+			}
+			if string(b) != tt.out {
+				t.Fatalf("UnstableString.MarshalJSON() = %s, want %s", b, tt.out)
+			}
+		})
+	}
+}
+
+// 结构体往返：数字形式保留原始字面量，输出为字符串
+func Test_UnstableString_structRoundTrip(t *testing.T) {
+	tests := []struct {
+		in  []byte
+		out []byte
+	}{
+		{[]byte(`{"A":"x"}`), []byte(`{"A":"x"}`)},
+		{[]byte(`{"A":95.65}`), []byte(`{"A":"95.65"}`)},
+		{[]byte(`{"A":null}`), []byte(`{"A":null}`)},
+		{[]byte(`{}`), []byte(`{"A":null}`)},
+	}
+	for _, tt := range tests {
+		t.Run(string(tt.in), func(t *testing.T) {
+			var s struct {
+				A *UnstableString
+			}
+			if err := json.Unmarshal(tt.in, &s); err != nil {
+				t.Fatalf("json.Unmarshal() error = %v", err)
+			}
+			b, err := json.Marshal(s)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v", err)
+			}
+			if !bytes.Equal(b, tt.out) {
+				t.Fatalf("round trip = %s, want %s", b, tt.out)
 			}
 		})
 	}

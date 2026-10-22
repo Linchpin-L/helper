@@ -1,74 +1,142 @@
 package helper
 
 import (
+	"bytes"
 	"database/sql/driver"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"time"
 )
 
-// json 解析前，可以是字符串形式，也可能是数字形式
-// 都会转换为 int 类型
+// 接口返回值可能是 number、string(number) 或 null。
+// 兼容 "3"、3、3.0、"3.0"；null / "" / "null" 解析为 0。
 type UnstableInt int
 
 func (u *UnstableInt) UnmarshalJSON(data []byte) error {
-	if len(data) == 0 {
+	*u = 0
+
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || string(data) == "null" {
 		return nil
 	}
-	// 尝试移除首尾的引号
-	if data[0] == '"' && data[len(data)-1] == '"' {
-		if len(data) == 1 {
-			return errors.New("invalid JSON string")
+
+	if data[0] == '"' {
+		if len(data) < 2 || data[len(data)-1] != '"' {
+			return fmt.Errorf("UnstableInt: invalid JSON string %q", data)
 		}
-		if len(data) == 2 {
+		data = bytes.TrimSpace(data[1 : len(data)-1])
+		if len(data) == 0 || string(data) == "null" {
 			return nil
 		}
-		data = data[1 : len(data)-1]
 	}
-	temp, err := strconv.Atoi(string(data))
+
+	// 优先按整数解析
+	if i, err := strconv.Atoi(string(data)); err == nil {
+		*u = UnstableInt(i)
+		return nil
+	}
+
+	// 兼容 3.0 / "3.0" 这类浮点表示
+	f, err := strconv.ParseFloat(string(data), 64)
 	if err != nil {
-		return err
+		return fmt.Errorf("UnstableInt: parse %q: %w", data, err)
 	}
-	*u = UnstableInt(temp)
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return fmt.Errorf("UnstableInt: invalid value %q", data)
+	}
+
+	*u = UnstableInt(int(f))
 	return nil
 }
 
 func (u UnstableInt) MarshalJSON() ([]byte, error) {
-	num := strconv.Itoa(int(u))
-	return []byte(num), nil
+	return []byte(strconv.Itoa(int(u))), nil
 }
 
-// 接口返回值有时会返回字符串形式的浮点数值
+// 接口返回值可能是 number、string(number) 或 null，统一解析为 float64。
+// null / "" / "null" 解析为 0；复用变量时会先清零。
 type UnstableFloat float64
 
 // 实现 json 解析接口
 func (u *UnstableFloat) UnmarshalJSON(data []byte) error {
-	if len(data) == 0 {
+	*u = 0 // 防止变量复用时残留旧值
+
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || string(data) == "null" {
 		return nil
 	}
-	if data[0] == '"' && data[len(data)-1] == '"' {
-		if len(data) == 1 {
-			return errors.New("invalid JSON string")
+
+	// 去掉字符串形式的外层引号
+	if data[0] == '"' {
+		if len(data) < 2 || data[len(data)-1] != '"' {
+			return fmt.Errorf("UnstableFloat: invalid JSON string %q", data)
 		}
-		if len(data) == 2 {
+		data = bytes.TrimSpace(data[1 : len(data)-1])
+		if len(data) == 0 || string(data) == "null" {
 			return nil
 		}
-		data = data[1 : len(data)-1]
 	}
-	temp, err := strconv.ParseFloat(string(data), 64)
+
+	f, err := strconv.ParseFloat(string(data), 64)
 	if err != nil {
-		return err
+		return fmt.Errorf("UnstableFloat: parse %q: %w", data, err)
 	}
-	*u = UnstableFloat(temp)
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return fmt.Errorf("UnstableFloat: invalid value %q", data)
+	}
+
+	*u = UnstableFloat(f)
 	return nil
 }
 
 // 实现 json 序列化接口
 func (u UnstableFloat) MarshalJSON() ([]byte, error) {
-	num := strconv.FormatFloat(float64(u), 'f', -1, 64)
-	return []byte(num), nil
+	f := float64(u)
+	// NaN / Inf 不是合法 JSON，输出 null
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return []byte("null"), nil
+	}
+	return []byte(strconv.FormatFloat(f, 'f', -1, 64)), nil
+}
+
+// 兼容 string / number / null。
+// 用于接口字段类型不稳定的场景（如 qyjmxyl 可能返回 "95.65" 或 95.65）。
+// 空值序列化为 null。
+type UnstableString string
+
+func (s *UnstableString) UnmarshalJSON(data []byte) error {
+	*s = ""
+
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || string(data) == "null" {
+		return nil
+	}
+
+	// 字符串形式：交给 encoding/json 处理转义
+	if data[0] == '"' {
+		var v string
+		if err := json.Unmarshal(data, &v); err != nil {
+			return fmt.Errorf("UnstableString: %w", err)
+		}
+		if v == "null" {
+			return nil
+		}
+		*s = UnstableString(v)
+		return nil
+	}
+
+	// 数字形式：保留原始字面量（如 95.65）
+	*s = UnstableString(data)
+	return nil
+}
+
+func (s UnstableString) MarshalJSON() ([]byte, error) {
+	if s == "" {
+		return []byte("null"), nil
+	}
+	return json.Marshal(string(s))
 }
 
 // Date 表示一个仅包含“年月日”的日期，可用于映射数据库 DATE 字段。
@@ -117,7 +185,7 @@ func DateFromTime(t time.Time) Date {
 // 如果计算结果仍表示一个日期，应使用 DateFromTime() 转换回 Date，
 // 以保证 Date 的内部约束不被破坏。
 func (d Date) UTC() time.Time {
-    return time.Time(d)
+	return time.Time(d)
 }
 
 // InLocation 返回本地零点的时间
@@ -165,23 +233,23 @@ func (j Date) MarshalJSON() ([]byte, error) {
 }
 
 func (d *Date) UnmarshalJSON(data []byte) error {
-    if string(data) == "null" {
-        *d = Date{}
-        return nil
-    }
+	if string(data) == "null" {
+		*d = Date{}
+		return nil
+	}
 
-    var s string
-    if err := json.Unmarshal(data, &s); err != nil {
-        return err
-    }
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
 
-    t, err := time.Parse(time.DateOnly, s)
-    if err != nil {
-        return err
-    }
+	t, err := time.Parse(time.DateOnly, s)
+	if err != nil {
+		return err
+	}
 
-    *d = DateFromTime(t)
-    return nil
+	*d = DateFromTime(t)
+	return nil
 }
 
 // 只响应一个日期
