@@ -718,3 +718,26 @@ func TestIsDifference(t *testing.T) {
 		})
 	}
 }
+
+func TestRandBytesSecure(t *testing.T) {
+	const n = 64
+	b, err := RandBytesSecure(n)
+	if err != nil {
+		t.Fatalf("RandBytesSecure(%d) 返回错误: %v", n, err)
+	}
+	if len(b) != n {
+		t.Fatalf("RandBytesSecure(%d) 长度 = %d", n, len(b))
+	}
+	for _, x := range b {
+		if !strings.ContainsRune(numSequence, rune(x)) {
+			t.Fatalf("RandBytesSecure 产生了字符集之外的字符: %q", x)
+		}
+	}
+	other, err := RandBytesSecure(n)
+	if err != nil {
+		t.Fatalf("RandBytesSecure(%d) 返回错误: %v", n, err)
+	}
+	if string(b) == string(other) {
+		t.Fatal("RandBytesSecure 两次生成了相同结果")
+	}
+}

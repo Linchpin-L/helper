@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"crypto/des"
 	"crypto/md5"
+	cryptorand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -251,8 +252,11 @@ func GetQuarterOfYear(t time.Time) int {
 const numSequence = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 // 获取指定长度的随机字符串，仅包含字母和数字
-func RandBytes(len int) []byte {
-	res := make([]byte, len)
+//
+// 使用 math/rand 且以当前时间为种子, 输出可预测,
+// 不可用于令牌、密钥等安全敏感场景, 那些场景请使用 RandBytesSecure
+func RandBytes(n int) []byte {
+	res := make([]byte, n)
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	r.Read(res)
 
@@ -261,6 +265,36 @@ func RandBytes(len int) []byte {
 		res[i] = numSequence[x%62]
 	}
 	return res
+}
+
+// 获取指定长度的密码学安全随机字符串，仅包含字母和数字
+// 字符集与 RandBytes 一致. 用于令牌、密钥等安全敏感场景
+func RandBytesSecure(n int) ([]byte, error) {
+	if n < 0 {
+		return nil, errors.New("n must be non-negative")
+	}
+
+	res := make([]byte, 0, n)
+	buf := make([]byte, n)
+	// 拒绝采样上界: 不超过 256 的最大 len(numSequence) 整数倍, 保证取模后每个字符等概率
+	// 硬编码阈值会在字符集长度变化后静默引入偏置, 因此由字符集长度推导
+	limit := byte(256 - 256%len(numSequence))
+	for len(res) < n {
+		if _, err := cryptorand.Read(buf); err != nil {
+			// 系统随机源不可用, 无法保证安全性
+			return nil, err
+		}
+		for _, x := range buf {
+			if x >= limit {
+				continue
+			}
+			res = append(res, numSequence[x%byte(len(numSequence))])
+			if len(res) == n {
+				break
+			}
+		}
+	}
+	return res, nil
 }
 
 // 将十进制数转换成 36 进制的
